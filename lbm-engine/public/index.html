@@ -1,0 +1,480 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>D2Q9 MRT Lattice Boltzmann Wind Tunnel</title>
+    <style>
+        /* ==================================================================
+           CSS Custom Properties — single source of truth for theming
+           ================================================================== */
+        :root {
+            --bg-primary: #0a0a0f;
+            --bg-panel: #111118;
+            --bg-panel-hover: #1a1a24;
+            --bg-input: #0d0d14;
+            --border: #2a2a3a;
+            --border-active: #4a4a6a;
+            --text-primary: #e8e8f0;
+            --text-secondary: #8888aa;
+            --text-muted: #555570;
+            --accent-cyan: #00d4ff;
+            --accent-orange: #ff8800;
+            --accent-green: #00ff88;
+            --accent-red: #ff4444;
+            --accent-yellow: #ffdd00;
+            --font-mono: 'SF Mono', 'Fira Code', 'JetBrains Mono', 'Cascadia Code', monospace;
+            --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+            --radius-sm: 4px;
+            --radius-md: 8px;
+            --radius-lg: 12px;
+        }
+
+        /* ==================================================================
+           Reset & Base
+           ================================================================== */
+        *, *::before, *::after {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+
+        html, body {
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background: var(--bg-primary);
+            color: var(--text-primary);
+            font-family: var(--font-sans);
+            font-size: 13px;
+            -webkit-font-smoothing: antialiased;
+        }
+
+        /* ==================================================================
+           Layout: Full-bleed canvas with floating control panels
+           ================================================================== */
+        #app-container {
+            position: relative;
+            width: 100vw;
+            height: 100vh;
+        }
+
+        #lbm-canvas {
+            display: block;
+            width: 100%;
+            height: 100%;
+            background: #050508;
+        }
+
+        /* ==================================================================
+           Floating Control Panel — top-left
+           ================================================================== */
+        .panel {
+            position: absolute;
+            background: var(--bg-panel);
+            border: 1px solid var(--border);
+            border-radius: var(--radius-lg);
+            padding: 16px;
+            backdrop-filter: blur(12px);
+            -webkit-backdrop-filter: blur(12px);
+            box-shadow: 0 4px 24px rgba(0, 0, 0, 0.6);
+            user-select: none;
+        }
+
+        .panel-controls {
+            top: 16px;
+            left: 16px;
+            width: 280px;
+        }
+
+        .panel-telemetry {
+            top: 16px;
+            right: 16px;
+            width: 200px;
+        }
+
+        .panel-title {
+            font-family: var(--font-mono);
+            font-size: 11px;
+            font-weight: 600;
+            letter-spacing: 0.1em;
+            text-transform: uppercase;
+            color: var(--accent-cyan);
+            margin-bottom: 14px;
+            padding-bottom: 8px;
+            border-bottom: 1px solid var(--border);
+        }
+
+        /* ==================================================================
+           Control Groups
+           ================================================================== */
+        .control-group {
+            margin-bottom: 14px;
+        }
+
+        .control-group:last-child {
+            margin-bottom: 0;
+        }
+
+        .control-label {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 6px;
+        }
+
+        .control-label span:first-child {
+            font-size: 11px;
+            font-weight: 500;
+            color: var(--text-secondary);
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+        }
+
+        .control-value {
+            font-family: var(--font-mono);
+            font-size: 12px;
+            color: var(--accent-cyan);
+            font-weight: 600;
+        }
+
+        /* ==================================================================
+           Range Slider — custom styled
+           ================================================================== */
+        input[type="range"] {
+            -webkit-appearance: none;
+            appearance: none;
+            width: 100%;
+            height: 4px;
+            background: var(--bg-input);
+            border-radius: 2px;
+            outline: none;
+            cursor: pointer;
+        }
+
+        input[type="range"]::-webkit-slider-thumb {
+            -webkit-appearance: none;
+            appearance: none;
+            width: 14px;
+            height: 14px;
+            background: var(--accent-cyan);
+            border-radius: 50%;
+            cursor: grab;
+            box-shadow: 0 0 8px rgba(0, 212, 255, 0.4);
+            transition: box-shadow 0.15s ease;
+        }
+
+        input[type="range"]::-webkit-slider-thumb:hover {
+            box-shadow: 0 0 14px rgba(0, 212, 255, 0.7);
+        }
+
+        input[type="range"]::-moz-range-thumb {
+            width: 14px;
+            height: 14px;
+            background: var(--accent-cyan);
+            border-radius: 50%;
+            cursor: grab;
+            border: none;
+            box-shadow: 0 0 8px rgba(0, 212, 255, 0.4);
+        }
+
+        input[type="range"]::-webkit-slider-runnable-track {
+            height: 4px;
+            background: linear-gradient(to right, var(--accent-cyan), var(--accent-orange));
+            border-radius: 2px;
+        }
+
+        input[type="range"]::-moz-range-track {
+            height: 4px;
+            background: linear-gradient(to right, var(--accent-cyan), var(--accent-orange));
+            border-radius: 2px;
+        }
+
+        /* ==================================================================
+           Buttons
+           ================================================================== */
+        .btn-row {
+            display: flex;
+            gap: 8px;
+            margin-top: 14px;
+            padding-top: 12px;
+            border-top: 1px solid var(--border);
+        }
+
+        .btn {
+            flex: 1;
+            padding: 8px 12px;
+            border: 1px solid var(--border);
+            border-radius: var(--radius-md);
+            background: var(--bg-input);
+            color: var(--text-primary);
+            font-family: var(--font-mono);
+            font-size: 12px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.15s ease;
+            text-align: center;
+        }
+
+        .btn:hover {
+            background: var(--bg-panel-hover);
+            border-color: var(--border-active);
+        }
+
+        .btn.active {
+            background: rgba(0, 212, 255, 0.12);
+            border-color: var(--accent-cyan);
+            color: var(--accent-cyan);
+        }
+
+        .btn-reset {
+            border-color: var(--accent-red);
+            color: var(--accent-red);
+        }
+
+        .btn-reset:hover {
+            background: rgba(255, 68, 68, 0.1);
+        }
+
+        /* ==================================================================
+           Select Dropdown
+           ================================================================== */
+        select {
+            width: 100%;
+            padding: 6px 10px;
+            background: var(--bg-input);
+            color: var(--text-primary);
+            border: 1px solid var(--border);
+            border-radius: var(--radius-sm);
+            font-family: var(--font-mono);
+            font-size: 12px;
+            cursor: pointer;
+            outline: none;
+        }
+
+        select:focus {
+            border-color: var(--accent-cyan);
+        }
+
+        /* ==================================================================
+           Telemetry Panel
+           ================================================================== */
+        .telemetry-row {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 6px 0;
+            border-bottom: 1px solid rgba(42, 42, 58, 0.5);
+        }
+
+        .telemetry-row:last-child {
+            border-bottom: none;
+        }
+
+        .telemetry-label {
+            font-size: 10px;
+            font-weight: 500;
+            color: var(--text-muted);
+            text-transform: uppercase;
+            letter-spacing: 0.08em;
+        }
+
+        .telemetry-value {
+            font-family: var(--font-mono);
+            font-size: 13px;
+            font-weight: 700;
+            color: var(--accent-green);
+        }
+
+        .telemetry-row.warning .telemetry-value {
+            color: var(--accent-red);
+            animation: pulse-warn 1s ease-in-out infinite;
+        }
+
+        @keyframes pulse-warn {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.5; }
+        }
+
+        /* ==================================================================
+           Status Bar — bottom
+           ================================================================== */
+        .status-bar {
+            position: absolute;
+            bottom: 0;
+            left: 0;
+            right: 0;
+            height: 28px;
+            background: rgba(17, 17, 24, 0.9);
+            border-top: 1px solid var(--border);
+            display: flex;
+            align-items: center;
+            padding: 0 16px;
+            gap: 20px;
+            font-family: var(--font-mono);
+            font-size: 10px;
+            color: var(--text-muted);
+        }
+
+        .status-item {
+            display: flex;
+            align-items: center;
+            gap: 5px;
+        }
+
+        .status-dot {
+            width: 6px;
+            height: 6px;
+            border-radius: 50%;
+            background: var(--accent-green);
+        }
+
+        .status-dot.idle {
+            background: var(--accent-yellow);
+        }
+
+        /* ==================================================================
+           Title Badge
+           ================================================================== */
+        .title-badge {
+            position: absolute;
+            bottom: 36px;
+            left: 16px;
+            font-family: var(--font-mono);
+            font-size: 10px;
+            color: var(--text-muted);
+            letter-spacing: 0.05em;
+        }
+
+        .title-badge strong {
+            color: var(--text-secondary);
+        }
+    </style>
+</head>
+<body>
+    <div id="app-container">
+        <!-- ============================================================
+             WebGL Canvas — full viewport, GPU-driven rendering
+             ============================================================ -->
+        <canvas id="lbm-canvas"></canvas>
+
+        <!-- ============================================================
+             Control Panel — top-left floating overlay
+             ============================================================ -->
+        <div class="panel panel-controls">
+            <div class="panel-title">◈ Wind Tunnel Controls</div>
+
+            <!-- Vehicle Profile -->
+            <div class="control-group">
+                <div class="control-label">
+                    <span>Profile</span>
+                </div>
+                <select id="profile-select">
+                    <option value="naca0012" selected>NACA 0012 Airfoil</option>
+                    <option value="cylinder">Cylinder (Von Kármán)</option>
+                    <option value="sportscar">Sports Car</option>
+                    <option value="semitruck">Semi-Truck</option>
+                </select>
+            </div>
+
+            <!-- Inlet Velocity -->
+            <div class="control-group">
+                <div class="control-label">
+                    <span>Inlet Velocity</span>
+                    <span class="control-value" id="velocity-value">0.040</span>
+                </div>
+                <input type="range" id="velocity-slider"
+                       min="0.001" max="0.170" step="0.001" value="0.04">
+            </div>
+
+            <!-- Viscosity -->
+            <div class="control-group">
+                <div class="control-label">
+                    <span>Kinematic Viscosity (ν)</span>
+                    <span class="control-value" id="viscosity-value">0.0200</span>
+                </div>
+                <input type="range" id="viscosity-slider"
+                       min="0.001" max="0.1" step="0.0005" value="0.02">
+            </div>
+
+            <!-- Steps per Frame -->
+            <div class="control-group">
+                <div class="control-label">
+                    <span>Steps / Frame</span>
+                    <span class="control-value" id="steps-value">10</span>
+                </div>
+                <input type="range" id="steps-slider"
+                       min="1" max="50" step="1" value="10">
+            </div>
+
+            <!-- Action Buttons -->
+            <div class="btn-row">
+                <button class="btn" id="play-btn">▶ Play</button>
+                <button class="btn btn-reset" id="reset-btn">↺ Reset</button>
+            </div>
+        </div>
+
+        <!-- ============================================================
+             Telemetry Panel — top-right floating overlay
+             ============================================================ -->
+        <div class="panel panel-telemetry">
+            <div class="panel-title">◈ Telemetry</div>
+
+            <div class="telemetry-row">
+                <span class="telemetry-label">Render FPS</span>
+                <span class="telemetry-value" id="fps-value">—</span>
+            </div>
+
+            <div class="telemetry-row">
+                <span class="telemetry-label">Grid Steps/s</span>
+                <span class="telemetry-value" id="gups-value">—</span>
+            </div>
+
+            <div class="telemetry-row">
+                <span class="telemetry-label">Mach Number</span>
+                <span class="telemetry-value" id="mach-value">0.0693</span>
+            </div>
+
+            <div class="telemetry-row">
+                <span class="telemetry-label">Reynolds №</span>
+                <span class="telemetry-value" id="re-value">—</span>
+            </div>
+
+            <div class="telemetry-row">
+                <span class="telemetry-label">Drag (Fx)</span>
+                <span class="telemetry-value" id="drag-value">—</span>
+            </div>
+
+            <div class="telemetry-row">
+                <span class="telemetry-label">Lift (Fy)</span>
+                <span class="telemetry-value" id="lift-value">—</span>
+            </div>
+        </div>
+
+        <!-- ============================================================
+             Status Bar — bottom
+             ============================================================ -->
+        <div class="status-bar">
+            <div class="status-item">
+                <div class="status-dot idle" id="status-dot"></div>
+                <span id="status-text">Ready</span>
+            </div>
+            <div class="status-item">
+                <span>Grid: 1024 × 512</span>
+            </div>
+            <div class="status-item">
+                <span>D2Q9 MRT · Bouzidi BC · WebGL 2.0</span>
+            </div>
+        </div>
+
+        <!-- ============================================================
+             Title Badge
+             ============================================================ -->
+        <div class="title-badge">
+            <strong>LBM Wind Tunnel</strong> · D2Q9 MRT · WebAssembly + WebGL 2.0
+        </div>
+    </div>
+
+    <script src="main.js"></script>
+</body>
+</html>
