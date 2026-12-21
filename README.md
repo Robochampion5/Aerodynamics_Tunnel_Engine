@@ -26,7 +26,7 @@ Aerodynamics/
 ├── Project_Brief.md              # Architectural master brief
 ├── phased_execution_plan.md      # Phase descriptions & objectives
 ├── lbm-engine/
-│   ├── build.sh                  # Emscripten build script (em++)
+│   ├── build.sh                  # Emscripten build script (em++) → engine.* and engine-mt.*
 │   ├── serve.py                  # Dev server with COOP/COEP headers
 │   ├── phase1_python/            # Python/NumPy reference implementation
 │   │   ├── constants.py          #   D2Q9 lattice constants, M/M_inv
@@ -34,6 +34,10 @@ Aerodynamics/
 │   │   └── main.py               #   Cylinder flow validation driver
 │   ├── phase2_cpp/
 │   │   └── engine.cpp            # C++ SoA engine with Bouzidi BCs
+│   ├── tests/
+│   │   ├── run_tests.sh          # Test runner (C++ then JS)
+│   │   ├── test_engine.cpp       # Native C++ engine tests
+│   │   └── test_geometry.js      # JS geometry tests (node)
 │   └── public/
 │       ├── index.html            # UI: floating panels, sliders, telemetry
 │       ├── main.js               # WebGL 2.0 renderer + app state machine
@@ -46,6 +50,8 @@ Aerodynamics/
 |------|---------|---------|
 | **Emscripten SDK** | 3.x+ | Compiles `engine.cpp` → WebAssembly |
 | **Python 3** | 3.8+ | Dev server (`serve.py`) |
+| **C++17 compiler** | — | Native engine tests (`$CXX`, default `c++`) |
+| **Node.js** | — | JS geometry tests (`tests/test_geometry.js`) |
 | **Modern Browser** | Chrome 91+ / Firefox 89+ / Safari 15.2+ | WebGL 2.0 + Web Workers |
 
 ### Installing Emscripten
@@ -68,21 +74,36 @@ chmod +x build.sh
 ./build.sh
 ```
 
-This produces `public/engine.js` (Emscripten glue) and `public/engine.wasm` (~10 KB) from `phase2_cpp/engine.cpp`.
+`build.sh` compiles `phase2_cpp/engine.cpp` into two variants in `public/`:
+
+- `engine.js` / `engine.wasm`: single-threaded; works without cross-origin isolation.
+- `engine-mt.js` / `engine-mt.wasm`: pthreads build (`-DLBM_THREADS -pthread`) over a SharedArrayBuffer heap. Requires cross-origin isolation (see step 2). The thread pool defaults to 4 workers and can be set via `Module.lbmThreads`.
+
+`build.sh` uses `em++` from `PATH`; if it is missing, it sources `$HOME/emsdk/emsdk_env.sh` or `$EMSDK/emsdk_env.sh`, and exits with an error if neither works.
 
 ### 2. Start the dev server
 
 ```bash
-python3 serve.py
+python3 serve.py [port]   # default port 8080
 ```
 
-The server adds the required cross-origin isolation headers (`Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp`) and serves on `http://localhost:8080`.
+The server adds the required cross-origin isolation headers (`Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp`) and serves `public/` on `http://localhost:8080`. SharedArrayBuffer, which the `engine-mt` build needs, is only available in a cross-origin isolated page, so load the app through this server rather than opening the files directly.
 
 ### 3. Open in browser
 
 Navigate to [http://localhost:8080](http://localhost:8080). Select a vehicle profile, adjust inlet velocity, and press **▶ Play**.
 
 > **Note:** The Wasm build artifacts (`engine.js` and `engine.wasm`) are excluded from version control via `.gitignore`. You must run `./build.sh` after cloning before the app will work.
+
+## Run Tests
+
+```bash
+cd lbm-engine
+./tests/run_tests.sh           # full suite (includes ~20 s vortex-shedding run)
+./tests/run_tests.sh --quick   # skip the long vortex-shedding validation
+```
+
+The script compiles `tests/test_engine.cpp` natively (`${CXX:-c++} -O3 -std=c++17 -DLBM_THREADS -pthread`) and runs it with any arguments passed through, then runs `node tests/test_geometry.js`. It does not need Emscripten.
 
 ## Controls
 
