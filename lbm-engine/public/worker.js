@@ -1,270 +1,322 @@
 // ===========================================================================
-// worker.js — Web Worker: Wasm LBM Engine Concurrency Layer
+// worker.js — Web Worker: Wasm LBM engine host
 // ===========================================================================
-// Instantiates the Emscripten-compiled Wasm module, casts Float32Array views
-// directly over the Wasm linear memory heap, and exposes the underlying
-// ArrayBuffer to the main thread via postMessage transfer.
+// * Loads engine-mt.js (pthreads, SharedArrayBuffer heap) when the page is
+//   cross-origin isolated, otherwise the single-threaded engine.js.
+// * Shared mode: the Wasm heap IS a SharedArrayBuffer. It is handed to the
+//   main thread once; each frame only a pointer to the freshly written
+//   (double-buffered) display field is posted — zero copies, zero GC.
+// * Fallback mode: the display field is copied into a small pool of
+//   ArrayBuffers that ping-pong between threads as Transferables.
+// * Physics state machine: soft-start ramp, peak-local-Mach governor,
+//   divergence detection + automatic recovery, adaptive step batching.
 //
-// MEMORY CONTRACT:
-//   The Wasm module's linear memory (wasmMemory.buffer) is an ArrayBuffer.
-//   We do NOT use SharedArrayBuffer here because Emscripten's memory growth
-//   invalidates all views over a SharedArrayBuffer (the spec forbids growing
-//   a shared WebAssembly.Memory). Instead, after each physics batch, we
-//   send a snapshot of the macroscopic arrays to the main thread via
-//   Transferable postMessage (zero-copy for the transfer itself).
-//
-//   If cross-origin isolation headers are configured and the grid is fixed,
-//   the main thread can directly reference the same backing buffer via
-//   the memory export. We handle both paths.
+// Emscripten's pthread pool spawns its workers from this same script URL,
+// so a pthread worker (named "em-pthread") just loads the runtime.
 // ===========================================================================
-
 'use strict';
 
-let Module = null;
-let wasmMemory = null;
-let wasmExports = null;
+if (self.name === 'em-pthread') {
+    importScripts('engine-mt.js');
+} else {
+(function () {
 
-// Cached views — re-created if memory grows
-let uxView = null;
-let uyView = null;
-let rhoView = null;
+importScripts('geometry.js');
 
-// Grid dimensions
-let NX = 0;
-let NY = 0;
-let numCells = 0;
+const CS = 1 / Math.sqrt(3);          // lattice speed of sound
+const LOCAL_MACH_THROTTLE = 0.42;     // governor engages above this peak local Mach
+const LOCAL_MACH_RELEASE = 0.33;      // and relaxes below this
+const RAMP_STEPS = 1500;              // soft-start length (steps)
+const TARGET_BATCH_MS = 14;           // physics batch budget per published frame
 
-// Simulation parameters (mutable from main thread)
-let inletVelocity = 0.04;
-let viscosity = 0.02;
+let M = null;                          // Emscripten Module
+let NX = 0, NY = 0, N = 0;
+let threads = 1;
+let shared = false;
 
-// Physics step batching: how many LBM steps per message back to renderer
-let stepsPerFrame = 10;
+const params = {
+    inletVelocity: 0.06,
+    viscosity: 0.002,
+    smagorinsky: 0.12,
+    autoSteps: true,
+    stepsPerFrame: 10
+};
 
-// Telemetry
-let stepCount = 0;
-let lastTelemetryTime = performance.now();
-let stepsPerSecond = 0;
-
-// Run state
 let running = false;
-let animFrameId = null;
+let uEff = 0;              // inlet velocity actually applied (ramp × governor)
+let govScale = 1;          // governor multiplier on the requested velocity
+let batch = 4;
+let stepMs = 5;
+let totalSteps = 0;
+let lastPostedBuffer = null;
+let rateSteps = 0, rateT0 = performance.now(), stepsPerSecond = 0;
+let loopScheduled = false;
+const bufferPool = [];     // fallback mode: recycled frame buffers
+const MAX_POOL = 3;
+let poolOutstanding = 0;
 
-// ===========================================================================
-// Relaxation rates from viscosity
-// ===========================================================================
-// For D2Q9 MRT, the kinematic viscosity ν relates to the stress relaxation
-// rate s_ν via:  ν = (1/s_ν - 0.5) / 3
-//           =>  s_ν = 1 / (3ν + 0.5)
-//
-// The other relaxation rates (bulk viscosity, energy, energy-squared, etc.)
-// are set to standard stable values. s0 (density) = 0 always (conserved).
-// ===========================================================================
-function computeRelaxationRates(nu) {
-    const s_nu = 1.0 / (3.0 * nu + 0.5);
-
-    // Standard MRT relaxation vector for D2Q9:
-    // s0 = 0 (density, conserved)
-    // s1 = 1.4 (energy)
-    // s2 = 1.4 (energy squared)
-    // s3 = 0 (x-momentum, conserved)
-    // s4 = 1.2 (energy flux x)
-    // s5 = 0 (y-momentum, conserved)
-    // s6 = 1.2 (energy flux y)
-    // s7 = s_nu (stress tensor, pxx - pyy)
-    // s8 = s_nu (stress tensor, pxy)
-    return [0.0, 1.4, 1.4, 0.0, 1.2, 0.0, 1.2, s_nu, s_nu];
+function heap() {
+    if (self.wasmMemory) return self.wasmMemory.buffer;
+    return M.HEAPU8.buffer;
 }
 
-// ===========================================================================
-// Rebuild Float32Array views over Wasm memory at current pointer positions
-// ===========================================================================
-function rebuildViews() {
-    if (!wasmExports) return;
-
-    const uxPtr  = wasmExports._get_ux_ptr();
-    const uyPtr  = wasmExports._get_uy_ptr();
-    const rhoPtr = wasmExports._get_rho_ptr();
-
-    const heap = wasmMemory.buffer;
-
-    // Cast Float32Array directly onto the Wasm heap — zero copy
-    uxView  = new Float32Array(heap, uxPtr,  numCells);
-    uyView  = new Float32Array(heap, uyPtr,  numCells);
-    rhoView = new Float32Array(heap, rhoPtr, numCells);
+function applyRelaxation() {
+    const sNu = 1 / (3 * params.viscosity + 0.5);
+    // s_e, s_eps = 1.4 (bulk/energy), s_q = 1.2 (energy flux), s_nu from viscosity
+    M._set_relaxation(1.4, 1.4, 1.2, 1.2, sNu, sNu);
+    M._set_smagorinsky(params.smagorinsky);
 }
 
-// ===========================================================================
-// Physics loop — called via setTimeout to yield control back to message queue
-// ===========================================================================
+function loadEngine(msg) {
+    const wantThreads = Math.max(1, Math.min(msg.threads || 4, 16));
+    const canShare = self.crossOriginIsolated === true && typeof SharedArrayBuffer !== 'undefined' && wantThreads > 1;
+
+    const configure = (mt) => {
+        self.Module = {
+            lbmThreads: mt ? wantThreads - 1 : 0,
+            locateFile: (p) => p,
+            onRuntimeInitialized: () => onEngineReady(mt ? wantThreads : 1, mt),
+            printErr: (t) => console.warn('[engine]', t)
+        };
+    };
+
+    if (canShare) {
+        try {
+            configure(true);
+            importScripts('engine-mt.js');
+            return;
+        } catch (err) {
+            console.warn('[Worker] engine-mt.js unavailable, falling back to single thread:', err.message);
+        }
+    }
+    configure(false);
+    importScripts('engine.js');
+}
+
+function onEngineReady(nThreads, mt) {
+    M = self.Module;
+    threads = nThreads;
+    M._init_engine(NX, NY, 0, threads);
+    applyRelaxation();
+    shared = mt && heap() instanceof SharedArrayBuffer;
+    uEff = 0;
+    post({
+        type: 'ready', nx: NX, ny: NY, threads: M._get_threads(), shared,
+        isolated: self.crossOriginIsolated === true
+    });
+}
+
+function post(msg, transfer) {
+    self.postMessage(msg, transfer || []);
+}
+
+// ---------------------------------------------------------------------------
+// Geometry: rasterize in this worker, copy into Wasm memory, hand to engine
+// ---------------------------------------------------------------------------
+function setGeometry(spec) {
+    const t0 = performance.now();
+    let body;
+    try {
+        body = LBMGeometry.buildBody(spec, NX, NY);
+    } catch (err) {
+        post({ type: 'error', message: 'Geometry: ' + err.message });
+        return;
+    }
+    const sPtr = M._malloc(N);
+    const qPtr = M._malloc(9 * N * 4);
+    new Uint8Array(heap(), sPtr, N).set(body.solidMask);
+    new Float32Array(heap(), qPtr, 9 * N).set(body.qArray);
+    M._set_boundary(sPtr, qPtr);
+    M._free(sPtr);
+    M._free(qPtr);
+
+    const mask = body.solidMask;   // private copy: safe to transfer
+    post({
+        type: 'geometry',
+        solidMask: mask.buffer,
+        refLength: body.refLength,
+        kind: body.kind,
+        links: M._get_link_count(),
+        solidCount: body.solidCount,
+        ms: performance.now() - t0
+    }, [mask.buffer]);
+    publishFrame(0);
+}
+
+// ---------------------------------------------------------------------------
+// Physics loop
+// ---------------------------------------------------------------------------
 function physicsLoop() {
+    loopScheduled = false;
     if (!running) return;
 
-    const S = computeRelaxationRates(viscosity);
+    const n = params.autoSteps ? batch : params.stepsPerFrame;
+    const target = params.inletVelocity * govScale;
+    // Soft start / smooth retargeting: approach the target over ~RAMP_STEPS
+    const maxDelta = (Math.max(params.inletVelocity, 0.01) / RAMP_STEPS) * n;
+    if (uEff < target) uEff = Math.min(target, uEff + maxDelta);
+    else uEff = Math.max(target, uEff - maxDelta);
 
-    for (let batch = 0; batch < stepsPerFrame; batch++) {
-        wasmExports._step_engine(
-            S[0], S[1], S[2], S[3], S[4], S[5], S[6], S[7], S[8],
-            inletVelocity
-        );
-        stepCount++;
+    const t0 = performance.now();
+    const status = M._step_batch(n, uEff);
+    const dt = performance.now() - t0;
+    totalSteps += n;
+    rateSteps += n;
+
+    stepMs = 0.8 * stepMs + 0.2 * (dt / n);
+    if (params.autoSteps) {
+        batch = Math.max(1, Math.min(200, Math.round(TARGET_BATCH_MS / Math.max(stepMs, 0.01))));
     }
 
-    // Views may have been invalidated by memory growth inside step_engine
-    // (Emscripten's ALLOW_MEMORY_GROWTH). Rebuild unconditionally — the
-    // Float32Array constructor is cheap when buffer hasn't changed.
-    if (wasmMemory.buffer !== uxView.buffer) {
-        rebuildViews();
+    if (status !== 0) {
+        recoverFromDivergence();
+        schedule();
+        return;
     }
 
-    // Snapshot the macroscopic arrays for the renderer.
-    // We copy into fresh buffers and transfer them (zero-copy postMessage).
-    const uxSnap  = new Float32Array(numCells);
-    const uySnap  = new Float32Array(numCells);
-    const rhoSnap = new Float32Array(numCells);
+    // Peak-local-Mach governor: throttle the inlet before compressibility
+    // errors collapse the solution, release slowly once safe again.
+    const peakMach = M._get_max_speed() / CS;
+    if (peakMach > LOCAL_MACH_THROTTLE) govScale = Math.max(0.2, govScale * 0.96);
+    else if (peakMach < LOCAL_MACH_RELEASE && govScale < 1) govScale = Math.min(1, govScale * 1.004);
 
-    uxSnap.set(uxView);
-    uySnap.set(uyView);
-    rhoSnap.set(rhoView);
-
-    // Telemetry: compute steps/second
     const now = performance.now();
-    const dt = now - lastTelemetryTime;
-    if (dt >= 500) {
-        stepsPerSecond = (stepCount / dt) * 1000;
-        stepCount = 0;
-        lastTelemetryTime = now;
+    if (now - rateT0 >= 500) {
+        stepsPerSecond = rateSteps * 1000 / (now - rateT0);
+        rateSteps = 0;
+        rateT0 = now;
     }
 
-    // Transfer ownership of the typed array buffers to main thread
-    self.postMessage({
-        type: 'frame',
-        ux:  uxSnap.buffer,
-        uy:  uySnap.buffer,
-        rho: rhoSnap.buffer,
-        nx:  NX,
-        ny:  NY,
-        forceX: wasmExports._get_force_x(),
-        forceY: wasmExports._get_force_y(),
-        stepsPerSecond: stepsPerSecond
-    }, [uxSnap.buffer, uySnap.buffer, rhoSnap.buffer]);
-
-    // Yield then schedule next iteration
-    setTimeout(physicsLoop, 0);
+    publishFrame(n);
+    schedule();
 }
 
-// ===========================================================================
-// Set boundary geometry from main thread
-// ===========================================================================
-function setBoundary(solidMask, qArray) {
-    if (!wasmExports) return;
-
-    // Allocate in Wasm linear memory
-    const solidBytes = numCells;
-    const solidPtr = wasmExports._malloc(solidBytes);
-    const solidHeap = new Uint8Array(wasmMemory.buffer, solidPtr, solidBytes);
-    solidHeap.set(new Uint8Array(solidMask));
-
-    let qPtr = 0;
-    if (qArray && qArray.byteLength > 0) {
-        const qFloats = 9 * numCells;
-        qPtr = wasmExports._malloc(qFloats * 4);
-        const qHeap = new Float32Array(wasmMemory.buffer, qPtr, qFloats);
-        qHeap.set(new Float32Array(qArray));
+function schedule() {
+    if (running && !loopScheduled) {
+        loopScheduled = true;
+        setTimeout(physicsLoop, 0);
     }
-
-    wasmExports._set_boundary(solidPtr, qPtr);
-
-    wasmExports._free(solidPtr);
-    if (qPtr !== 0) wasmExports._free(qPtr);
-
-    rebuildViews();
 }
 
-// ===========================================================================
-// Message handler
-// ===========================================================================
-self.onmessage = async function(e) {
-    const msg = e.data;
+function recoverFromDivergence() {
+    M._init_engine(NX, NY, 0, threads);   // keeps the body, restarts the flow from rest
+    applyRelaxation();
+    uEff = 0;
+    govScale = Math.max(0.2, govScale * 0.7);
+    post({ type: 'diverged', govScale });
+    publishFrame(0);
+}
 
-    switch (msg.type) {
-        case 'init': {
-            NX = msg.nx || 1024;
-            NY = msg.ny || 512;
-            numCells = NX * NY;
-            inletVelocity = msg.inletVelocity || 0.04;
-            viscosity = msg.viscosity || 0.02;
-            stepsPerFrame = msg.stepsPerFrame || 10;
+function telemetry(n) {
+    return {
+        steps: totalSteps,
+        batch: n,
+        stepsPerSecond: running ? stepsPerSecond : 0,
+        mlups: running ? stepsPerSecond * N / 1e6 : 0,
+        forceX: M._get_force_x(),
+        forceY: M._get_force_y(),
+        maxSpeed: M._get_max_speed(),
+        mass: M._get_mass() / N,
+        uEff,
+        govScale
+    };
+}
 
-            // Load the Emscripten glue + Wasm
-            // The Emscripten glue (engine.js) expects to be loaded
-            // in a context where `Module` is configurable.
-            Module = {
-                locateFile: function(path) {
-                    // Resolve Wasm binary relative to worker location
-                    return (msg.wasmDir || '') + path;
-                },
-                onRuntimeInitialized: function() {
-                    wasmExports = Module;
-                    wasmMemory = Module.asm ? Module.asm.d : Module.wasmMemory;
+function publishFrame(n) {
+    const ptr = M._get_display_ptr();
+    const msg = Object.assign({ type: 'frame', nx: NX, ny: NY }, telemetry(n));
 
-                    // If wasmMemory is not directly exposed, dig into exports
-                    if (!wasmMemory && Module.HEAPU8) {
-                        wasmMemory = { buffer: Module.HEAPU8.buffer };
-                    }
-
-                    // Initialize the engine
-                    wasmExports._init_engine(NX, NY, inletVelocity);
-                    rebuildViews();
-
-                    self.postMessage({ type: 'ready', nx: NX, ny: NY });
-                }
-            };
-
-            // Import the Emscripten glue script
-            importScripts((msg.wasmDir || '') + 'engine.js');
-            break;
+    if (shared) {
+        const buf = heap();
+        if (buf !== lastPostedBuffer) {          // first frame or memory growth
+            msg.memory = buf;
+            lastPostedBuffer = buf;
         }
+        msg.ptr = ptr;
+        post(msg);
+        return;
+    }
 
-        case 'start': {
-            if (!running) {
-                running = true;
-                stepCount = 0;
-                lastTelemetryTime = performance.now();
-                physicsLoop();
+    // Fallback: copy into a recycled transferable buffer. Backpressure: if the
+    // renderer still holds every buffer, send telemetry only.
+    let out = bufferPool.pop();
+    if (!out) {
+        if (poolOutstanding >= MAX_POOL) { msg.type = 'stats'; post(msg); return; }
+        out = new ArrayBuffer(3 * N * 4);
+    }
+    poolOutstanding++;
+    new Float32Array(out).set(new Float32Array(heap(), ptr, 3 * N));
+    msg.field = out;
+    post(msg, [out]);
+}
+
+// ---------------------------------------------------------------------------
+// Messages from the main thread
+// ---------------------------------------------------------------------------
+self.onmessage = (e) => {
+    const msg = e.data;
+    switch (msg.type) {
+        case 'init':
+            NX = msg.nx; NY = msg.ny; N = NX * NY;
+            Object.assign(params, msg.params || {});
+            try {
+                loadEngine(msg);
+            } catch (err) {
+                post({ type: 'error', fatal: true, message: 'Could not load the Wasm engine (' + err.message + '). Run ./build.sh first.' });
             }
             break;
-        }
 
-        case 'stop': {
-            running = false;
+        case 'start':
+            if (M && !running) { running = true; rateSteps = 0; rateT0 = performance.now(); schedule(); }
             break;
-        }
+
+        case 'stop':
+            running = false;
+            if (M) publishFrame(0);
+            break;
+
+        case 'step_once':
+            if (M && !running) {
+                const n = params.stepsPerFrame;
+                if (uEff === 0) uEff = Math.min(params.inletVelocity * govScale, params.inletVelocity * 0.25);
+                if (M._step_batch(n, uEff) !== 0) recoverFromDivergence();
+                totalSteps += n;
+                publishFrame(n);
+            }
+            break;
 
         case 'set_params': {
-            if (msg.inletVelocity !== undefined) inletVelocity = msg.inletVelocity;
-            if (msg.viscosity !== undefined) viscosity = msg.viscosity;
-            if (msg.stepsPerFrame !== undefined) stepsPerFrame = msg.stepsPerFrame;
+            const prevU = params.inletVelocity;
+            Object.assign(params, msg.params);
+            if (params.inletVelocity !== prevU) govScale = 1;   // user changed the target: re-evaluate
+            if (M) applyRelaxation();
             break;
         }
 
-        case 'set_boundary': {
-            setBoundary(msg.solidMask, msg.qArray || null);
+        case 'set_geometry':
+            if (M) setGeometry(msg.spec);
             break;
-        }
 
-        case 'reset': {
-            running = false;
-            inletVelocity = msg.inletVelocity || inletVelocity;
-            if (wasmExports) {
-                wasmExports._init_engine(NX, NY, inletVelocity);
-                rebuildViews();
-                if (msg.solidMask) {
-                    setBoundary(msg.solidMask, msg.qArray || null);
-                }
+        case 'reset':
+            if (M) {
+                M._init_engine(NX, NY, 0, threads);
+                applyRelaxation();
+                uEff = 0;
+                govScale = 1;
+                totalSteps = 0;
+                publishFrame(0);
             }
-            self.postMessage({ type: 'reset_done' });
+            post({ type: 'reset_done' });
             break;
-        }
+
+        case 'recycle':
+            poolOutstanding = Math.max(0, poolOutstanding - 1);
+            if (msg.buffer && msg.buffer.byteLength === 3 * N * 4 && bufferPool.length < MAX_POOL) {
+                bufferPool.push(msg.buffer);
+            }
+            break;
     }
 };
+
+})();
+}

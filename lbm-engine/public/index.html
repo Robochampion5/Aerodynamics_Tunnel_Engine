@@ -1,480 +1,479 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>D2Q9 MRT Lattice Boltzmann Wind Tunnel</title>
-    <style>
-        /* ==================================================================
-           CSS Custom Properties — single source of truth for theming
-           ================================================================== */
-        :root {
-            --bg-primary: #0a0a0f;
-            --bg-panel: #111118;
-            --bg-panel-hover: #1a1a24;
-            --bg-input: #0d0d14;
-            --border: #2a2a3a;
-            --border-active: #4a4a6a;
-            --text-primary: #e8e8f0;
-            --text-secondary: #8888aa;
-            --text-muted: #555570;
-            --accent-cyan: #00d4ff;
-            --accent-orange: #ff8800;
-            --accent-green: #00ff88;
-            --accent-red: #ff4444;
-            --accent-yellow: #ffdd00;
-            --font-mono: 'SF Mono', 'Fira Code', 'JetBrains Mono', 'Cascadia Code', monospace;
-            --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
-            --radius-sm: 4px;
-            --radius-md: 8px;
-            --radius-lg: 12px;
-        }
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>D2Q9 MRT Lattice Boltzmann Wind Tunnel</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 16 16%22%3E%3Cpath d=%22M1 9c3-5 9-5 14-2v3H1z%22 fill=%22%2300d4ff%22/%3E%3C/svg%3E">
+<meta name="description" content="Real-time 1024×512 D2Q9 MRT Lattice Boltzmann wind tunnel in the browser: WebAssembly physics, WebGL 2 rendering.">
+<style>
+:root {
+    --bg-primary: #0a0a0f;
+    --bg-panel: rgba(15, 15, 22, 0.86);
+    --bg-raised: #171722;
+    --bg-input: #0d0d14;
+    --border: #2a2a3a;
+    --border-active: #4a4a6a;
+    --text-primary: #e8e8f0;
+    --text-secondary: #a3a3bd;
+    --text-muted: #77778f;
+    --accent-cyan: #00d4ff;
+    --accent-orange: #ff8800;
+    --accent-green: #00ff88;
+    --accent-red: #ff5c5c;
+    --accent-yellow: #ffdd00;
+    --font-mono: 'SF Mono', 'Fira Code', 'JetBrains Mono', 'Cascadia Code', ui-monospace, monospace;
+    --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+    --radius-sm: 4px;
+    --radius-md: 8px;
+    --radius-lg: 12px;
+    color-scheme: dark;
+}
 
-        /* ==================================================================
-           Reset & Base
-           ================================================================== */
-        *, *::before, *::after {
-            box-sizing: border-box;
-            margin: 0;
-            padding: 0;
-        }
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
-        html, body {
-            width: 100%;
-            height: 100%;
-            overflow: hidden;
-            background: var(--bg-primary);
-            color: var(--text-primary);
-            font-family: var(--font-sans);
-            font-size: 13px;
-            -webkit-font-smoothing: antialiased;
-        }
+html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: var(--bg-primary); color: var(--text-primary);
+    font-family: var(--font-sans); font-size: 13px;
+    -webkit-font-smoothing: antialiased;
+}
 
-        /* ==================================================================
-           Layout: Full-bleed canvas with floating control panels
-           ================================================================== */
-        #app-container {
-            position: relative;
-            width: 100vw;
-            height: 100vh;
-        }
+:focus-visible { outline: 2px solid var(--accent-cyan); outline-offset: 2px; }
 
-        #lbm-canvas {
-            display: block;
-            width: 100%;
-            height: 100%;
-            background: #050508;
-        }
+#app { position: relative; width: 100vw; height: 100vh; }
+#lbm-canvas { display: block; width: 100%; height: calc(100% - 28px); background: #040406; }
 
-        /* ==================================================================
-           Floating Control Panel — top-left
-           ================================================================== */
-        .panel {
-            position: absolute;
-            background: var(--bg-panel);
-            border: 1px solid var(--border);
-            border-radius: var(--radius-lg);
-            padding: 16px;
-            backdrop-filter: blur(12px);
-            -webkit-backdrop-filter: blur(12px);
-            box-shadow: 0 4px 24px rgba(0, 0, 0, 0.6);
-            user-select: none;
-        }
+/* ---------------------------------------------------------------- panels */
+.panel {
+    position: absolute;
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    backdrop-filter: blur(14px) saturate(1.2);
+    -webkit-backdrop-filter: blur(14px) saturate(1.2);
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.55);
+    transition: opacity 0.2s ease, transform 0.2s ease;
+}
+.panels-hidden .panel { opacity: 0; pointer-events: none; transform: translateY(-6px); }
+.panels-hidden #panels-show { display: inline-flex; }
 
-        .panel-controls {
-            top: 16px;
-            left: 16px;
-            width: 280px;
-        }
+.panel-controls {
+    top: 14px; left: 14px; width: 292px;
+    max-height: calc(100% - 64px); overflow-y: auto;
+    padding: 14px 16px 16px;
+    scrollbar-width: thin; scrollbar-color: var(--border) transparent;
+}
+.panel-telemetry { top: 14px; right: 14px; width: 236px; padding: 14px 16px; }
 
-        .panel-telemetry {
-            top: 16px;
-            right: 16px;
-            width: 200px;
-        }
+.panel-title {
+    display: flex; align-items: center; justify-content: space-between;
+    font-family: var(--font-mono); font-size: 11px; font-weight: 600;
+    letter-spacing: 0.1em; text-transform: uppercase; color: var(--accent-cyan);
+    padding-bottom: 10px; margin-bottom: 4px; border-bottom: 1px solid var(--border);
+}
 
-        .panel-title {
-            font-family: var(--font-mono);
-            font-size: 11px;
-            font-weight: 600;
-            letter-spacing: 0.1em;
-            text-transform: uppercase;
-            color: var(--accent-cyan);
-            margin-bottom: 14px;
-            padding-bottom: 8px;
-            border-bottom: 1px solid var(--border);
-        }
+.section { padding: 12px 0 2px; border-bottom: 1px solid rgba(42, 42, 58, 0.6); }
+.section-label {
+    font-family: var(--font-mono); font-size: 10px; font-weight: 600;
+    letter-spacing: 0.12em; text-transform: uppercase; color: var(--text-muted);
+    margin-bottom: 10px;
+}
 
-        /* ==================================================================
-           Control Groups
-           ================================================================== */
-        .control-group {
-            margin-bottom: 14px;
-        }
+.control { margin-bottom: 12px; }
+.control-row { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 6px; gap: 8px; }
+.control-row label { font-size: 11.5px; font-weight: 500; color: var(--text-secondary); }
+.value { font-family: var(--font-mono); font-size: 12px; font-weight: 600; color: var(--accent-cyan); white-space: nowrap; }
+.sub { font-family: var(--font-mono); font-size: 10.5px; color: var(--text-muted); margin-left: 6px; }
+.hint { font-size: 10.5px; color: var(--accent-yellow); min-height: 13px; margin-top: 4px; line-height: 1.35; }
+.meta { font-family: var(--font-mono); font-size: 10px; color: var(--text-muted); line-height: 1.5; margin: -4px 0 10px; }
 
-        .control-group:last-child {
-            margin-bottom: 0;
-        }
+@keyframes flash { 0% { color: var(--accent-yellow); text-shadow: 0 0 10px rgba(255, 221, 0, 0.7); } 100% { color: var(--accent-cyan); text-shadow: none; } }
+.value.flash { animation: flash 0.9s ease-out; }
 
-        .control-label {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            margin-bottom: 6px;
-        }
+/* ---------------------------------------------------------- range slider
+   Hairline "wake" track with a glowing ring thumb (React Bits "Wake
+   Slider" idea, rebuilt as a native range input). */
+input[type="range"] {
+    -webkit-appearance: none; appearance: none;
+    width: 100%; height: 18px; background: transparent; cursor: pointer;
+}
+input[type="range"]::-webkit-slider-runnable-track {
+    height: 3px; border-radius: 2px;
+    background: linear-gradient(to right, rgba(0, 212, 255, 0.55), rgba(255, 136, 0, 0.55));
+}
+input[type="range"]::-moz-range-track {
+    height: 3px; border-radius: 2px;
+    background: linear-gradient(to right, rgba(0, 212, 255, 0.55), rgba(255, 136, 0, 0.55));
+}
+input[type="range"]::-webkit-slider-thumb {
+    -webkit-appearance: none; appearance: none;
+    width: 14px; height: 14px; margin-top: -5.5px; border-radius: 50%;
+    background: var(--bg-primary); border: 2px solid var(--accent-cyan);
+    box-shadow: 0 0 0 3px rgba(0, 212, 255, 0.12), 0 0 10px rgba(0, 212, 255, 0.45);
+    transition: box-shadow 0.15s ease, transform 0.15s ease;
+}
+input[type="range"]::-moz-range-thumb {
+    width: 11px; height: 11px; border-radius: 50%;
+    background: var(--bg-primary); border: 2px solid var(--accent-cyan);
+    box-shadow: 0 0 10px rgba(0, 212, 255, 0.45);
+}
+input[type="range"]:hover::-webkit-slider-thumb,
+input[type="range"]:focus-visible::-webkit-slider-thumb { transform: scale(1.15); box-shadow: 0 0 0 4px rgba(0, 212, 255, 0.2), 0 0 16px rgba(0, 212, 255, 0.7); }
+input[type="range"]:focus-visible { outline: none; }
+input[type="range"]:focus-visible::-webkit-slider-runnable-track { box-shadow: 0 0 0 2px rgba(0, 212, 255, 0.4); }
+input[type="range"]:focus-visible::-moz-range-track { box-shadow: 0 0 0 2px rgba(0, 212, 255, 0.4); }
+input[type="range"]:disabled { opacity: 0.35; cursor: not-allowed; }
 
-        .control-label span:first-child {
-            font-size: 11px;
-            font-weight: 500;
-            color: var(--text-secondary);
-            text-transform: uppercase;
-            letter-spacing: 0.05em;
-        }
+/* --------------------------------------------------------------- select */
+.select-row { display: flex; gap: 6px; }
+select {
+    flex: 1; min-width: 0; padding: 7px 10px;
+    background: var(--bg-input); color: var(--text-primary);
+    border: 1px solid var(--border); border-radius: var(--radius-md);
+    font-family: var(--font-mono); font-size: 12px; cursor: pointer;
+}
+select:hover { border-color: var(--border-active); }
 
-        .control-value {
-            font-family: var(--font-mono);
-            font-size: 12px;
-            color: var(--accent-cyan);
-            font-weight: 600;
-        }
+/* ------------------------------------------------------------- switches */
+.switch { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; cursor: pointer; }
+.switch span { font-size: 11.5px; color: var(--text-secondary); }
+.switch input {
+    -webkit-appearance: none; appearance: none; flex: none;
+    width: 30px; height: 17px; border-radius: 9px;
+    background: var(--bg-input); border: 1px solid var(--border-active);
+    position: relative; cursor: pointer; transition: background 0.15s ease, border-color 0.15s ease;
+}
+.switch input::after {
+    content: ''; position: absolute; top: 2px; left: 2px;
+    width: 11px; height: 11px; border-radius: 50%; background: var(--text-muted);
+    transition: transform 0.18s ease, background 0.15s ease;
+}
+.switch input:checked { background: rgba(0, 212, 255, 0.18); border-color: var(--accent-cyan); }
+.switch input:checked::after { transform: translateX(13px); background: var(--accent-cyan); }
 
-        /* ==================================================================
-           Range Slider — custom styled
-           ================================================================== */
-        input[type="range"] {
-            -webkit-appearance: none;
-            appearance: none;
-            width: 100%;
-            height: 4px;
-            background: var(--bg-input);
-            border-radius: 2px;
-            outline: none;
-            cursor: pointer;
-        }
+/* ---------------------------------------------------- segmented control
+   Sliding pill with a springy overshoot (React Bits "Rubber Segment"
+   idea, rebuilt with plain buttons + CSS). */
+.segmented {
+    position: relative; display: grid; grid-template-columns: repeat(3, 1fr);
+    background: var(--bg-input); border: 1px solid var(--border);
+    border-radius: var(--radius-md); padding: 3px; margin-bottom: 12px;
+}
+.segmented::before {
+    content: ''; position: absolute; top: 3px; bottom: 3px; left: 3px;
+    width: calc((100% - 6px) / 3); border-radius: 6px;
+    background: rgba(0, 212, 255, 0.14); border: 1px solid rgba(0, 212, 255, 0.55);
+    transition: transform 0.28s cubic-bezier(0.34, 1.4, 0.64, 1);
+    transform: translateX(calc(var(--seg, 0) * 100%));
+}
+.segmented:has([data-field="1"][aria-checked="true"]) { --seg: 1; }
+.segmented:has([data-field="2"][aria-checked="true"]) { --seg: 2; }
+.segmented button {
+    position: relative; z-index: 1; background: none; border: none;
+    padding: 6px 0; font-family: var(--font-mono); font-size: 11px; font-weight: 600;
+    color: var(--text-muted); cursor: pointer; border-radius: 6px;
+}
+.segmented button[aria-checked="true"] { color: var(--accent-cyan); }
+.segmented button:hover { color: var(--text-primary); }
 
-        input[type="range"]::-webkit-slider-thumb {
-            -webkit-appearance: none;
-            appearance: none;
-            width: 14px;
-            height: 14px;
-            background: var(--accent-cyan);
-            border-radius: 50%;
-            cursor: grab;
-            box-shadow: 0 0 8px rgba(0, 212, 255, 0.4);
-            transition: box-shadow 0.15s ease;
-        }
+/* -------------------------------------------------------------- buttons */
+.btn-row { display: grid; grid-template-columns: 1.4fr 1fr 1fr; gap: 6px; margin-top: 14px; }
+.btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    padding: 8px 10px; border: 1px solid var(--border-active); border-radius: var(--radius-md);
+    background: var(--bg-input); color: var(--text-primary);
+    font-family: var(--font-mono); font-size: 12px; font-weight: 600; cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.btn:hover:not(:disabled) { background: var(--bg-raised); border-color: var(--text-muted); }
+.btn:disabled { opacity: 0.4; cursor: not-allowed; }
+.btn .icon { font-size: 10px; }
+.btn-primary { border-color: rgba(0, 212, 255, 0.6); color: var(--accent-cyan); }
+.btn-primary[aria-pressed="true"] { background: rgba(0, 212, 255, 0.14); }
+.btn-reset { color: var(--accent-red); border-color: rgba(255, 92, 92, 0.5); }
+.btn-reset:hover:not(:disabled) { background: rgba(255, 92, 92, 0.1); }
+.btn-small { padding: 6px 9px; font-size: 11px; flex: none; }
+.icon-btn {
+    background: none; border: 1px solid transparent; border-radius: var(--radius-sm);
+    color: var(--text-muted); font-family: var(--font-mono); font-size: 10px;
+    padding: 2px 6px; cursor: pointer; letter-spacing: 0.06em;
+}
+.icon-btn:hover { color: var(--text-primary); border-color: var(--border); }
+#panels-show {
+    display: none; position: absolute; top: 14px; left: 14px; z-index: 5;
+    background: var(--bg-panel); border: 1px solid var(--border);
+}
 
-        input[type="range"]::-webkit-slider-thumb:hover {
-            box-shadow: 0 0 14px rgba(0, 212, 255, 0.7);
-        }
+kbd {
+    font-family: var(--font-mono); font-size: 9.5px; color: var(--text-secondary);
+    border: 1px solid var(--border-active); border-bottom-width: 2px; border-radius: 3px; padding: 0 4px;
+}
+.shortcuts { margin-top: 12px; font-size: 10px; color: var(--text-muted); line-height: 1.9; }
 
-        input[type="range"]::-moz-range-thumb {
-            width: 14px;
-            height: 14px;
-            background: var(--accent-cyan);
-            border-radius: 50%;
-            cursor: grab;
-            border: none;
-            box-shadow: 0 0 8px rgba(0, 212, 255, 0.4);
-        }
+/* ------------------------------------------------------------ telemetry */
+.t-row {
+    display: flex; justify-content: space-between; align-items: baseline;
+    padding: 5px 0; border-bottom: 1px solid rgba(42, 42, 58, 0.45);
+}
+.t-row:last-child { border-bottom: none; }
+.t-label { font-size: 10px; font-weight: 500; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.08em; }
+.t-value { font-family: var(--font-mono); font-size: 13px; font-weight: 700; color: var(--accent-green); font-variant-numeric: tabular-nums; }
+.t-row.warn .t-value { color: var(--accent-red); }
+.t-group { margin-bottom: 8px; }
+.t-big { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin: 10px 0 4px; }
+.coef { background: var(--bg-input); border: 1px solid var(--border); border-radius: var(--radius-md); padding: 7px 9px; }
+.coef .t-label { display: block; margin-bottom: 2px; }
+.coef .t-value { font-size: 17px; color: var(--text-primary); }
 
-        input[type="range"]::-webkit-slider-runnable-track {
-            height: 4px;
-            background: linear-gradient(to right, var(--accent-cyan), var(--accent-orange));
-            border-radius: 2px;
-        }
+.spark { margin-top: 8px; }
+.spark svg { display: block; width: 100%; height: 30px; overflow: visible; cursor: crosshair; margin: 3px 0 1px; }
+.spark-line { fill: none; stroke: var(--accent-cyan); stroke-width: 2; vector-effect: non-scaling-stroke; stroke-linejoin: round; stroke-linecap: round; }
+.spark-zero { stroke: var(--border-active); stroke-width: 1; stroke-dasharray: 2 3; vector-effect: non-scaling-stroke; }
+.spark-dot { fill: var(--text-primary); stroke: var(--bg-primary); stroke-width: 2; vector-effect: non-scaling-stroke; }
+.spark-readout { font-family: var(--font-mono); font-size: 9.5px; color: var(--text-muted); min-height: 12px; }
 
-        input[type="range"]::-moz-range-track {
-            height: 4px;
-            background: linear-gradient(to right, var(--accent-cyan), var(--accent-orange));
-            border-radius: 2px;
-        }
+.governor {
+    display: flex; align-items: center; gap: 7px; margin-top: 10px; padding: 7px 9px;
+    border-radius: var(--radius-md); border: 1px solid var(--border); background: var(--bg-input);
+    font-size: 10.5px; color: var(--text-secondary); line-height: 1.35;
+}
+.governor::before { content: ''; flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--accent-green); }
+.governor[data-state="ramping"]::before { background: var(--accent-cyan); }
+.governor[data-state="throttled"] { border-color: rgba(255, 221, 0, 0.5); color: var(--accent-yellow); }
+.governor[data-state="throttled"]::before { background: var(--accent-yellow); box-shadow: 0 0 8px var(--accent-yellow); }
 
-        /* ==================================================================
-           Buttons
-           ================================================================== */
-        .btn-row {
-            display: flex;
-            gap: 8px;
-            margin-top: 14px;
-            padding-top: 12px;
-            border-top: 1px solid var(--border);
-        }
+/* ------------------------------------------------------------ colour bar */
+.colorbar {
+    position: absolute; left: 50%; bottom: 40px; transform: translateX(-50%);
+    width: min(440px, 46vw); padding: 7px 12px 6px;
+    background: var(--bg-panel); border: 1px solid var(--border); border-radius: var(--radius-md);
+    backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+}
+.colorbar-title { font-family: var(--font-mono); font-size: 10px; color: var(--text-secondary); text-align: center; margin-bottom: 5px; }
+#colorbar-ramp { height: 8px; border-radius: 4px; }
+.colorbar-ticks { display: flex; justify-content: space-between; margin-top: 3px; font-family: var(--font-mono); font-size: 9.5px; color: var(--text-muted); }
 
-        .btn {
-            flex: 1;
-            padding: 8px 12px;
-            border: 1px solid var(--border);
-            border-radius: var(--radius-md);
-            background: var(--bg-input);
-            color: var(--text-primary);
-            font-family: var(--font-mono);
-            font-size: 12px;
-            font-weight: 600;
-            cursor: pointer;
-            transition: all 0.15s ease;
-            text-align: center;
-        }
+/* ----------------------------------------------------------- status bar */
+.status-bar {
+    position: absolute; bottom: 0; left: 0; right: 0; height: 28px;
+    display: flex; align-items: center; gap: 18px; padding: 0 14px;
+    background: rgba(12, 12, 18, 0.96); border-top: 1px solid var(--border);
+    font-family: var(--font-mono); font-size: 10px; color: var(--text-muted);
+    white-space: nowrap; overflow: hidden;
+}
+.status-item { display: flex; align-items: center; gap: 6px; }
+.status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent-yellow); }
+.status-dot[data-state="running"] { background: var(--accent-green); box-shadow: 0 0 8px var(--accent-green); }
+.status-dot[data-state="loading"] { background: var(--accent-cyan); animation: pulse 1s ease-in-out infinite; }
+.status-dot[data-state="error"] { background: var(--accent-red); }
+.status-bar .push { margin-left: auto; }
+@keyframes pulse { 50% { opacity: 0.3; } }
 
-        .btn:hover {
-            background: var(--bg-panel-hover);
-            border-color: var(--border-active);
-        }
+/* --------------------------------------------------- drop zone overlay
+   Glowing halo drop target (21st.dev "Halo Dropzone" idea, native). */
+.drop-overlay {
+    position: absolute; inset: 0; z-index: 30; display: grid; place-items: center;
+    background: rgba(4, 4, 8, 0.72); backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px);
+}
+.drop-overlay[hidden] { display: none; }
+.drop-zone {
+    width: min(520px, 80vw); padding: 48px 32px; text-align: center; pointer-events: none;
+    border: 1.5px dashed rgba(0, 212, 255, 0.7); border-radius: 18px;
+    background: radial-gradient(ellipse at center, rgba(0, 212, 255, 0.10), transparent 70%);
+    box-shadow: 0 0 0 1px rgba(0, 212, 255, 0.15), 0 0 60px rgba(0, 212, 255, 0.25), inset 0 0 40px rgba(0, 212, 255, 0.08);
+    animation: halo 1.8s ease-in-out infinite;
+}
+.drop-zone h2 { font-family: var(--font-mono); font-size: 15px; color: var(--accent-cyan); margin-bottom: 8px; letter-spacing: 0.04em; }
+.drop-zone p { color: var(--text-secondary); font-size: 12px; line-height: 1.6; }
+@keyframes halo { 50% { box-shadow: 0 0 0 1px rgba(0, 212, 255, 0.3), 0 0 90px rgba(0, 212, 255, 0.4), inset 0 0 50px rgba(0, 212, 255, 0.12); } }
 
-        .btn.active {
-            background: rgba(0, 212, 255, 0.12);
-            border-color: var(--accent-cyan);
-            color: var(--accent-cyan);
-        }
+/* --------------------------------------------------------------- toasts */
+.toasts { position: absolute; top: 14px; left: 50%; transform: translateX(-50%); z-index: 40; display: grid; gap: 8px; width: min(460px, 90vw); pointer-events: none; }
+.toast {
+    padding: 10px 14px; border-radius: var(--radius-md); font-size: 12px; line-height: 1.45;
+    background: rgba(20, 20, 30, 0.96); border: 1px solid var(--border-active); color: var(--text-primary);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5); animation: toast-in 0.25s ease-out;
+    transition: opacity 0.3s ease, transform 0.3s ease;
+}
+.toast.ok { border-color: rgba(0, 255, 136, 0.5); }
+.toast.warn { border-color: rgba(255, 221, 0, 0.6); }
+.toast.error { border-color: rgba(255, 92, 92, 0.7); }
+.toast.out { opacity: 0; transform: translateY(-6px); }
+@keyframes toast-in { from { opacity: 0; transform: translateY(-8px); } }
 
-        .btn-reset {
-            border-color: var(--accent-red);
-            color: var(--accent-red);
-        }
+.fatal { position: absolute; inset: 0; z-index: 50; display: grid; place-items: center; background: rgba(4, 4, 8, 0.9); }
+.fatal[hidden] { display: none; }
+.fatal > div { max-width: 520px; padding: 24px; border: 1px solid rgba(255, 92, 92, 0.6); border-radius: var(--radius-lg); background: var(--bg-raised); }
+.fatal h2 { font-family: var(--font-mono); font-size: 14px; color: var(--accent-red); margin-bottom: 10px; }
+.fatal p { color: var(--text-secondary); line-height: 1.6; font-size: 12.5px; }
 
-        .btn-reset:hover {
-            background: rgba(255, 68, 68, 0.1);
-        }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 
-        /* ==================================================================
-           Select Dropdown
-           ================================================================== */
-        select {
-            width: 100%;
-            padding: 6px 10px;
-            background: var(--bg-input);
-            color: var(--text-primary);
-            border: 1px solid var(--border);
-            border-radius: var(--radius-sm);
-            font-family: var(--font-mono);
-            font-size: 12px;
-            cursor: pointer;
-            outline: none;
-        }
-
-        select:focus {
-            border-color: var(--accent-cyan);
-        }
-
-        /* ==================================================================
-           Telemetry Panel
-           ================================================================== */
-        .telemetry-row {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            padding: 6px 0;
-            border-bottom: 1px solid rgba(42, 42, 58, 0.5);
-        }
-
-        .telemetry-row:last-child {
-            border-bottom: none;
-        }
-
-        .telemetry-label {
-            font-size: 10px;
-            font-weight: 500;
-            color: var(--text-muted);
-            text-transform: uppercase;
-            letter-spacing: 0.08em;
-        }
-
-        .telemetry-value {
-            font-family: var(--font-mono);
-            font-size: 13px;
-            font-weight: 700;
-            color: var(--accent-green);
-        }
-
-        .telemetry-row.warning .telemetry-value {
-            color: var(--accent-red);
-            animation: pulse-warn 1s ease-in-out infinite;
-        }
-
-        @keyframes pulse-warn {
-            0%, 100% { opacity: 1; }
-            50% { opacity: 0.5; }
-        }
-
-        /* ==================================================================
-           Status Bar — bottom
-           ================================================================== */
-        .status-bar {
-            position: absolute;
-            bottom: 0;
-            left: 0;
-            right: 0;
-            height: 28px;
-            background: rgba(17, 17, 24, 0.9);
-            border-top: 1px solid var(--border);
-            display: flex;
-            align-items: center;
-            padding: 0 16px;
-            gap: 20px;
-            font-family: var(--font-mono);
-            font-size: 10px;
-            color: var(--text-muted);
-        }
-
-        .status-item {
-            display: flex;
-            align-items: center;
-            gap: 5px;
-        }
-
-        .status-dot {
-            width: 6px;
-            height: 6px;
-            border-radius: 50%;
-            background: var(--accent-green);
-        }
-
-        .status-dot.idle {
-            background: var(--accent-yellow);
-        }
-
-        /* ==================================================================
-           Title Badge
-           ================================================================== */
-        .title-badge {
-            position: absolute;
-            bottom: 36px;
-            left: 16px;
-            font-family: var(--font-mono);
-            font-size: 10px;
-            color: var(--text-muted);
-            letter-spacing: 0.05em;
-        }
-
-        .title-badge strong {
-            color: var(--text-secondary);
-        }
-    </style>
+/* ----------------------------------------------------------- responsive */
+@media (max-width: 1100px) {
+    .colorbar { left: auto; right: 14px; transform: none; width: 236px; }
+}
+@media (max-width: 860px) {
+    .panel-controls { top: auto; bottom: 36px; left: 8px; right: 8px; width: auto; max-height: 40vh; }
+    .panel-telemetry { top: 8px; left: 8px; right: 8px; width: auto; padding: 8px 12px; }
+    .panel-telemetry .panel-title { display: none; }
+    .panel-telemetry .t-group { display: grid; grid-template-columns: repeat(3, 1fr); column-gap: 12px; margin: 0; }
+    .panel-telemetry .t-row { flex-direction: column; align-items: flex-start; gap: 1px; padding: 3px 0; border: none; }
+    .t-big { margin: 4px 0 0; }
+    .spark, .colorbar, .hide-sm { display: none; }
+    #panels-show { top: auto; bottom: 36px; }
+}
+@media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+</style>
 </head>
 <body>
-    <div id="app-container">
-        <!-- ============================================================
-             WebGL Canvas — full viewport, GPU-driven rendering
-             ============================================================ -->
-        <canvas id="lbm-canvas"></canvas>
+<div id="app">
+    <canvas id="lbm-canvas" aria-label="Wind tunnel flow field visualization"></canvas>
 
-        <!-- ============================================================
-             Control Panel — top-left floating overlay
-             ============================================================ -->
-        <div class="panel panel-controls">
-            <div class="panel-title">◈ Wind Tunnel Controls</div>
+    <!-- ============================================================ controls -->
+    <aside class="panel panel-controls" aria-label="Wind tunnel controls">
+        <div class="panel-title">
+            <span>◈ Wind Tunnel</span>
+            <button class="icon-btn" id="panels-btn" aria-pressed="false" title="Hide panels (H)">HIDE</button>
+        </div>
 
-            <!-- Vehicle Profile -->
-            <div class="control-group">
-                <div class="control-label">
-                    <span>Profile</span>
+        <div class="section">
+            <div class="section-label">Body</div>
+            <div class="control">
+                <div class="control-row"><label for="profile-select">Profile</label></div>
+                <div class="select-row">
+                    <select id="profile-select">
+                        <option value="custom" disabled>Imported SVG</option>
+                    </select>
+                    <button class="btn btn-small" id="import-btn" title="Import an SVG silhouette (or drop one anywhere)">SVG…</button>
+                    <input type="file" id="svg-file" accept=".svg,image/svg+xml" class="sr-only" tabindex="-1" aria-hidden="true">
                 </div>
-                <select id="profile-select">
-                    <option value="naca0012" selected>NACA 0012 Airfoil</option>
-                    <option value="cylinder">Cylinder (Von Kármán)</option>
-                    <option value="sportscar">Sports Car</option>
-                    <option value="semitruck">Semi-Truck</option>
-                </select>
             </div>
+            <p class="meta" id="body-info">rasterizing…</p>
+            <div class="control">
+                <div class="control-row"><label for="size-slider">Size</label><span class="value" id="size-value">×1.00</span></div>
+                <input type="range" id="size-slider" min="0.5" max="1.6" step="0.05" value="1">
+            </div>
+            <div class="control">
+                <div class="control-row"><label for="aoa-slider">Angle of attack</label><span class="value" id="aoa-value">0°</span></div>
+                <input type="range" id="aoa-slider" min="-20" max="20" step="1" value="0">
+            </div>
+            <label class="switch"><span>Rest on ground (rolling road)</span><input type="checkbox" id="ground-toggle"></label>
+        </div>
 
-            <!-- Inlet Velocity -->
-            <div class="control-group">
-                <div class="control-label">
-                    <span>Inlet Velocity</span>
-                    <span class="control-value" id="velocity-value">0.040</span>
+        <div class="section">
+            <div class="section-label">Flow</div>
+            <div class="control">
+                <div class="control-row">
+                    <label for="velocity-slider">Inlet velocity</label>
+                    <span><span class="value" id="velocity-value">0.060</span><span class="sub" id="mach-value">Ma 0.104</span></span>
                 </div>
-                <input type="range" id="velocity-slider"
-                       min="0.001" max="0.170" step="0.001" value="0.04">
+                <input type="range" id="velocity-slider" min="0.005" max="0.17" step="0.001" value="0.06">
             </div>
-
-            <!-- Viscosity -->
-            <div class="control-group">
-                <div class="control-label">
-                    <span>Kinematic Viscosity (ν)</span>
-                    <span class="control-value" id="viscosity-value">0.0200</span>
+            <div class="control">
+                <div class="control-row">
+                    <label for="viscosity-slider">Viscosity ν</label>
+                    <span><span class="value" id="viscosity-value">0.0012</span><span class="sub" id="tau-value">τ 0.5036</span></span>
                 </div>
-                <input type="range" id="viscosity-slider"
-                       min="0.001" max="0.1" step="0.0005" value="0.02">
+                <input type="range" id="viscosity-slider" min="0" max="1000" step="1" value="360">
+                <div class="hint" id="nu-hint" aria-live="polite"></div>
             </div>
+            <label class="switch"><span>Smagorinsky LES (turbulence model)</span><input type="checkbox" id="les-toggle"></label>
+        </div>
 
-            <!-- Steps per Frame -->
-            <div class="control-group">
-                <div class="control-label">
-                    <span>Steps / Frame</span>
-                    <span class="control-value" id="steps-value">10</span>
-                </div>
-                <input type="range" id="steps-slider"
-                       min="1" max="50" step="1" value="10">
+        <div class="section">
+            <div class="section-label">Visualize</div>
+            <div class="segmented" role="radiogroup" aria-label="Field">
+                <button role="radio" data-field="0" aria-checked="true">Speed</button>
+                <button role="radio" data-field="1" aria-checked="false">Vorticity</button>
+                <button role="radio" data-field="2" aria-checked="false">Pressure</button>
             </div>
+            <label class="switch"><span>Smoke tracers</span><input type="checkbox" id="smoke-toggle"></label>
+        </div>
 
-            <!-- Action Buttons -->
-            <div class="btn-row">
-                <button class="btn" id="play-btn">▶ Play</button>
-                <button class="btn btn-reset" id="reset-btn">↺ Reset</button>
+        <div class="section">
+            <div class="section-label">Solver</div>
+            <label class="switch"><span>Adaptive steps per frame</span><input type="checkbox" id="auto-toggle"></label>
+            <div class="control">
+                <div class="control-row"><label for="steps-slider">Steps / frame</label><span class="value" id="steps-value">10</span></div>
+                <input type="range" id="steps-slider" min="1" max="60" step="1" value="10">
             </div>
         </div>
 
-        <!-- ============================================================
-             Telemetry Panel — top-right floating overlay
-             ============================================================ -->
-        <div class="panel panel-telemetry">
-            <div class="panel-title">◈ Telemetry</div>
-
-            <div class="telemetry-row">
-                <span class="telemetry-label">Render FPS</span>
-                <span class="telemetry-value" id="fps-value">—</span>
-            </div>
-
-            <div class="telemetry-row">
-                <span class="telemetry-label">Grid Steps/s</span>
-                <span class="telemetry-value" id="gups-value">—</span>
-            </div>
-
-            <div class="telemetry-row">
-                <span class="telemetry-label">Mach Number</span>
-                <span class="telemetry-value" id="mach-value">0.0693</span>
-            </div>
-
-            <div class="telemetry-row">
-                <span class="telemetry-label">Reynolds №</span>
-                <span class="telemetry-value" id="re-value">—</span>
-            </div>
-
-            <div class="telemetry-row">
-                <span class="telemetry-label">Drag (Fx)</span>
-                <span class="telemetry-value" id="drag-value">—</span>
-            </div>
-
-            <div class="telemetry-row">
-                <span class="telemetry-label">Lift (Fy)</span>
-                <span class="telemetry-value" id="lift-value">—</span>
-            </div>
+        <div class="btn-row">
+            <button class="btn btn-primary" id="play-btn" aria-pressed="false" disabled><span class="icon" aria-hidden="true">▶</span><span class="label">Run</span></button>
+            <button class="btn" id="step-btn" title="Advance one batch (S)" disabled>Step</button>
+            <button class="btn btn-reset" id="reset-btn" title="Restart the flow (R)" disabled>Reset</button>
         </div>
-
-        <!-- ============================================================
-             Status Bar — bottom
-             ============================================================ -->
-        <div class="status-bar">
-            <div class="status-item">
-                <div class="status-dot idle" id="status-dot"></div>
-                <span id="status-text">Ready</span>
-            </div>
-            <div class="status-item">
-                <span>Grid: 1024 × 512</span>
-            </div>
-            <div class="status-item">
-                <span>D2Q9 MRT · Bouzidi BC · WebGL 2.0</span>
-            </div>
+        <div class="shortcuts hide-sm">
+            <kbd>Space</kbd> run/pause · <kbd>S</kbd> step · <kbd>R</kbd> reset<br>
+            <kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> field · <kbd>T</kbd> smoke · <kbd>H</kbd> panels · drop an SVG to import
         </div>
+    </aside>
+    <button class="icon-btn" id="panels-show" onclick="document.getElementById('panels-btn').click()">SHOW PANELS (H)</button>
 
-        <!-- ============================================================
-             Title Badge
-             ============================================================ -->
-        <div class="title-badge">
-            <strong>LBM Wind Tunnel</strong> · D2Q9 MRT · WebAssembly + WebGL 2.0
+    <!-- =========================================================== telemetry -->
+    <aside class="panel panel-telemetry" aria-label="Telemetry">
+        <div class="panel-title"><span>◈ Telemetry</span></div>
+        <div class="t-group">
+            <div class="t-row"><span class="t-label">Render FPS</span><span class="t-value" id="fps-value">—</span></div>
+            <div class="t-row"><span class="t-label">Steps / s</span><span class="t-value" id="sps-value">—</span></div>
+            <div class="t-row"><span class="t-label">MLUPS</span><span class="t-value" id="mlups-value">—</span></div>
+            <div class="t-row" id="mach-inlet-row"><span class="t-label">Inlet Mach</span><span class="t-value" id="mach-inlet-value">—</span></div>
+            <div class="t-row" id="peak-mach-row"><span class="t-label">Peak local Mach</span><span class="t-value" id="peak-mach-value">—</span></div>
+            <div class="t-row"><span class="t-label">Reynolds №</span><span class="t-value" id="re-value">—</span></div>
         </div>
+        <div class="t-big">
+            <div class="coef"><span class="t-label">Drag C<sub>d</sub></span><span class="t-value" id="cd-value">—</span></div>
+            <div class="coef"><span class="t-label">Lift C<sub>l</sub></span><span class="t-value" id="cl-value">—</span></div>
+        </div>
+        <div class="spark">
+            <span class="t-label">C<sub>d</sub> history</span>
+            <svg id="spark-cd" viewBox="0 0 100 28" preserveAspectRatio="none" role="img" aria-label="Drag coefficient history">
+                <line class="spark-zero" x1="0" x2="100" y1="14" y2="14" style="display:none"/><polyline class="spark-line" points=""/><circle class="spark-dot" r="0"/>
+            </svg>
+            <div class="spark-readout" id="spark-cd-readout"></div>
+        </div>
+        <div class="spark">
+            <span class="t-label">C<sub>l</sub> history</span>
+            <svg id="spark-cl" viewBox="0 0 100 28" preserveAspectRatio="none" role="img" aria-label="Lift coefficient history">
+                <line class="spark-zero" x1="0" x2="100" y1="14" y2="14" style="display:none"/><polyline class="spark-line" points=""/><circle class="spark-dot" r="0"/>
+            </svg>
+            <div class="spark-readout" id="spark-cl-readout"></div>
+        </div>
+        <div class="governor" id="governor" data-state="nominal" role="status"><span class="gov-text">Governor nominal</span></div>
+    </aside>
+
+    <!-- ========================================================== colour bar -->
+    <div class="colorbar" aria-hidden="true">
+        <div class="colorbar-title" id="colorbar-title">Velocity magnitude</div>
+        <div id="colorbar-ramp"></div>
+        <div class="colorbar-ticks"><span id="colorbar-lo">0</span><span id="colorbar-mid"></span><span id="colorbar-hi"></span></div>
     </div>
 
-    <script src="main.js"></script>
+    <!-- ========================================================== status bar -->
+    <div class="status-bar">
+        <div class="status-item"><div class="status-dot" id="status-dot" data-state="loading"></div><span id="status-text" aria-live="polite">Loading engine…</span></div>
+        <div class="status-item">Grid 1024 × 512</div>
+        <div class="status-item hide-sm">step <span id="steps-total">0</span></div>
+        <div class="status-item hide-sm" id="engine-mode">—</div>
+        <div class="status-item push hide-sm">D2Q9 MRT · Bouzidi · LES · WebGL 2</div>
+    </div>
+
+    <div class="drop-overlay" id="drop-overlay" hidden>
+        <div class="drop-zone">
+            <h2>Drop an SVG silhouette</h2>
+            <p>Paths, polygons, rects, circles and ellipses become a sub-grid<br>Bouzidi boundary. Flow runs left → right; the body is scaled to fit.</p>
+        </div>
+    </div>
+    <div class="toasts" id="toasts"></div>
+    <div class="fatal" id="fatal" hidden role="alert"><div><h2>Cannot start the wind tunnel</h2><p></p></div></div>
+</div>
+
+<script src="geometry.js"></script>
+<script src="main.js"></script>
 </body>
 </html>
